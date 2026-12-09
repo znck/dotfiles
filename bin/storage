@@ -1,0 +1,367 @@
+#!/usr/bin/env bash
+#
+# storage — keep this Mac's disk usable.
+#
+#   storage status                 free space, drive state, cache locations
+#   storage link [--quiet]         point caches at the external drive when it is
+#                                  mounted, at local disk when it is not
+#   storage prune [caches|worktrees] [--all-merged] [--upload] [--dry-run] [--yes]
+#                                  delete stale caches and merged agent worktrees
+#
+# Caches (zk, Xcode DerivedData, npm, cargo) stay at their usual paths as
+# symlinks, so no tool needs configuring. Worktrees always stay local.
+# Written for macOS's bash 3.2.
+
+set -uo pipefail
+
+DRIVE="${STORAGE_DRIVE:-/Volumes/Developer}"
+DRIVE_ROOT="$DRIVE/Cache"
+LOCAL_ROOT="${STORAGE_LOCAL_ROOT:-$HOME/.local/share/storage/cache}"
+# Colon-separated directories whose children are git worktrees.
+WORKTREE_ROOTS="${STORAGE_WORKTREE_ROOTS:-$HOME/Workspace/znck/workspace/.claude/worktrees}"
+CACHE_AGE_DAYS="${STORAGE_CACHE_AGE_DAYS:-7}"
+DEVICE_SUPPORT_AGE_DAYS="${STORAGE_DEVICE_SUPPORT_AGE_DAYS:-30}"
+WORKTREE_AGE_DAYS="${STORAGE_WORKTREE_AGE_DAYS:-7}"
+PRESSURE_GB="${STORAGE_PRESSURE_GB:-25}"
+
+# "path|name": the path stays put; its content lives in <cache root>/<name>.
+CACHE_TARGETS=(
+  "$HOME/.cache/zk|zk"
+  "$HOME/Library/Developer/Xcode/DerivedData|xcode-derived-data"
+  "$HOME/.npm|npm"
+  "$HOME/.cargo/registry|cargo-registry"
+)
+
+QUIET=0
+DRY_RUN=0
+ASSUME_YES=0
+ALL_MERGED=0
+UPLOAD=0
+
+log() { [ "$QUIET" = 1 ] || echo "$(date '+%F %T') $*"; }
+warn() { echo "$(date '+%F %T') $*" >&2; }
+
+# ---------------------------------------------------------------- drive
+
+# A mounted volume has a different device number than the directory holding
+# its mount point; a stale empty /Volumes/<name> directory does not.
+drive_mounted() {
+  [ -d "$DRIVE" ] || return 1
+  [ "$(stat -f %d "$DRIVE" 2>/dev/null)" != "$(stat -f %d "$(dirname "$DRIVE")" 2>/dev/null)" ]
+}
+
+cache_root() {
+  if drive_mounted; then echo "$DRIVE_ROOT"; else echo "$LOCAL_ROOT"; fi
+}
+
+# ---------------------------------------------------------------- link
+
+link_target() {
+  local path="$1" name="$2" want local_dir drive_dir current
+  local_dir="$LOCAL_ROOT/$name"
+  drive_dir="$DRIVE_ROOT/$name"
+  if drive_mounted; then want="$drive_dir"; else want="$local_dir"; fi
+
+  # First run: adopt the existing real directory. Moving it onto the drive is a
+  # one-time copy; moving it to local disk is instant.
+  if [ -e "$path" ] && [ ! -L "$path" ]; then
+    mkdir -p "$(dirname "$want")"
+    if [ -e "$want" ] && [ -n "$(ls -A "$want" 2>/dev/null)" ]; then
+      warn "skip $path: $want already has content"
+      return 1
+    fi
+    rmdir "$want" 2>/dev/null || true
+    log "adopt $path -> $want"
+    mv "$path" "$want" || return 1
+  fi
+
+  mkdir -p "$want" "$(dirname "$path")" || return 1
+  current="$(readlink "$path" 2>/dev/null || true)"
+  if [ "$current" != "$want" ]; then
+    log "link $path -> $want"
+    ln -sfn "$want" "$path" || return 1
+  fi
+
+  # Caches are rebuildable: while the drive holds them, local copies only waste
+  # space on the Mac.
+  if [ "$want" = "$drive_dir" ] && [ -d "$local_dir" ] && [ -n "$(ls -A "$local_dir" 2>/dev/null)" ]; then
+    log "free local copy $local_dir"
+    rm -rf "${local_dir:?}"/* "${local_dir:?}"/.[!.]* 2>/dev/null || true
+  fi
+}
+
+cmd_link() {
+  local entry rc=0
+  for entry in "${CACHE_TARGETS[@]}"; do
+    link_target "${entry%%|*}" "${entry##*|}" || rc=1
+  done
+  return $rc
+}
+
+# ---------------------------------------------------------------- helpers
+
+free_gb() {
+  df -Pk "$HOME" | awk 'NR==2 { printf "%d", $4 / 1048576 }'
+}
+
+size_kb() {
+  du -sk "$1" 2>/dev/null | awk '{ print $1 }'
+}
+
+FREED_KB=0
+
+remove_path() {
+  local path="$1" reason="$2" kb
+  kb="$(size_kb "$path")"
+  kb="${kb:-0}"
+  if [ "$DRY_RUN" = 1 ]; then
+    log "would remove $path ($((kb / 1024)) MB, $reason)"
+    return
+  fi
+  log "remove $path ($((kb / 1024)) MB, $reason)"
+  if rm -rf "$path"; then FREED_KB=$((FREED_KB + kb)); fi
+}
+
+# True when nothing under $1 was modified in the last $2 days.
+tree_stale() {
+  [ -z "$(find "$1" -type f -mtime "-$2" -print -quit 2>/dev/null)" ]
+}
+
+# ---------------------------------------------------------------- caches
+
+prune_children() {
+  # prune_children <dir> <days> <reason>: remove direct children untouched for N days.
+  local dir="$1" days="$2" reason="$3" child
+  [ -d "$dir" ] || return 0
+  while IFS= read -r child; do
+    [ -n "$child" ] && remove_path "$child" "$reason"
+  done < <(find "$dir" -mindepth 1 -maxdepth 1 ! -name '.DS_Store' -mtime "+$days" 2>/dev/null)
+}
+
+prune_caches() {
+  local days="$CACHE_AGE_DAYS" dd
+
+  if [ "$(free_gb)" -lt "$PRESSURE_GB" ]; then
+    days=1
+    log "under $PRESSURE_GB GB free: pruning caches older than $days day"
+  fi
+
+  # Xcode's default DerivedData holds one folder per project.
+  prune_children "$HOME/Library/Developer/Xcode/DerivedData" "$days" "DerivedData idle ${days}d"
+
+  # zk's DerivedData folders are each one build; drop a whole one when idle.
+  for dd in "$HOME"/.cache/zk/xcode/DerivedData*; do
+    [ -d "$dd" ] || continue
+    tree_stale "$dd" "$days" && remove_path "$dd" "zk DerivedData idle ${days}d"
+  done
+
+  prune_children "$HOME/.cache/zk/nx/cache" "$days" "Nx cache idle ${days}d"
+
+  # One folder per OS version/device; Xcode recreates it on reconnect.
+  prune_children "$HOME/Library/Developer/Xcode/iOS DeviceSupport" "$DEVICE_SUPPORT_AGE_DAYS" "device support idle ${DEVICE_SUPPORT_AGE_DAYS}d"
+  prune_children "$HOME/Library/Developer/Xcode/watchOS DeviceSupport" "$DEVICE_SUPPORT_AGE_DAYS" "device support idle ${DEVICE_SUPPORT_AGE_DAYS}d"
+
+  if command -v xcrun >/dev/null 2>&1; then
+    if [ "$DRY_RUN" = 1 ]; then
+      log "would run: xcrun simctl delete unavailable"
+    else
+      xcrun simctl delete unavailable >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+# ---------------------------------------------------------------- worktrees
+
+ACTIVE_CWDS=""
+
+load_active_cwds() {
+  ACTIVE_CWDS="$(lsof -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')"
+}
+
+worktree_in_use() {
+  local wt="$1"
+  printf '%s\n%s\n' "$ACTIVE_CWDS" "$PWD" | awk -v p="$wt" '
+    index($0, p) == 1 && (length($0) == length(p) || substr($0, length(p) + 1, 1) == "/") { found = 1 }
+    END { exit !found }'
+}
+
+iso_to_epoch() {
+  date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$1" +%s 2>/dev/null
+}
+
+# Echo "merged" / "upload" / "skip: <why>" for a worktree, deciding what pruning it means.
+classify_worktree() {
+  local wt="$1" branch info merged_at oid age_days dirty
+  branch="$(git -C "$wt" symbolic-ref --short -q HEAD)"
+  [ -n "$branch" ] || { echo "skip: detached HEAD"; return; }
+  if worktree_in_use "$wt"; then echo "skip: in use"; return; fi
+  if [ -f "$(git -C "$wt" rev-parse --git-dir)/locked" ]; then echo "skip: locked"; return; fi
+  dirty="$(git -C "$wt" status --porcelain 2>/dev/null)"
+
+  info="$(cd "$wt" && gh pr list --head "$branch" --state merged --limit 1 \
+    --json mergedAt,headRefOid --jq '.[0] | select(. != null) | "\(.mergedAt) \(.headRefOid)"' 2>/dev/null)"
+
+  if [ -n "$info" ]; then
+    merged_at="${info%% *}"
+    oid="${info##* }"
+    if ! git -C "$wt" merge-base --is-ancestor HEAD "$oid" 2>/dev/null; then
+      # Commits after the merged PR: unpublished work, treat like any unmerged branch.
+      info=""
+    elif [ -n "$dirty" ]; then
+      echo "skip: merged but has uncommitted changes"
+      return
+    else
+      age_days=$(( ($(date +%s) - $(iso_to_epoch "$merged_at" || echo 0)) / 86400 ))
+      if [ "$ALL_MERGED" = 0 ] && [ "$age_days" -lt "$WORKTREE_AGE_DAYS" ]; then
+        echo "skip: merged ${age_days}d ago (< ${WORKTREE_AGE_DAYS}d)"
+        return
+      fi
+      echo "merged"
+      return
+    fi
+  fi
+
+  if [ "$UPLOAD" = 1 ]; then echo "upload"; else echo "skip: not merged"; fi
+}
+
+remove_worktree() {
+  local wt="$1" branch main
+  branch="$(git -C "$wt" symbolic-ref --short -q HEAD)"
+  main="$(dirname "$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir)")"
+  local kb
+  kb="$(size_kb "$wt")"
+  if git -C "$main" worktree remove --force "$wt"; then
+    FREED_KB=$((FREED_KB + ${kb:-0}))
+    git -C "$main" branch -D "$branch" >/dev/null 2>&1 || true
+  else
+    warn "could not remove worktree $wt"
+  fi
+}
+
+upload_worktree() {
+  local wt="$1" branch
+  branch="$(git -C "$wt" symbolic-ref --short -q HEAD)"
+  if [ -n "$(git -C "$wt" status --porcelain)" ]; then
+    git -C "$wt" add -A && git -C "$wt" commit -q -m "wip: snapshot before storage prune" || return 1
+  fi
+  git -C "$wt" push -u origin "$branch"
+}
+
+confirm() {
+  [ "$ASSUME_YES" = 1 ] && return 0
+  local choice
+  read -r -p "$1 (y/n) " choice
+  case "$choice" in y | Y | yes) return 0 ;; *) return 1 ;; esac
+}
+
+prune_worktrees() {
+  local root wt verdict merged="" upload="" root_list
+  command -v gh >/dev/null 2>&1 || { warn "gh missing; skipping worktrees"; return 0; }
+  load_active_cwds
+
+  root_list="$WORKTREE_ROOTS"
+  while [ -n "$root_list" ]; do
+    root="${root_list%%:*}"
+    case "$root_list" in *:*) root_list="${root_list#*:}" ;; *) root_list="" ;; esac
+    [ -d "$root" ] || continue
+    for wt in "$root"/*; do
+      [ -e "$wt/.git" ] || continue
+      verdict="$(classify_worktree "$wt")"
+      case "$verdict" in
+        merged) merged="$merged$wt"$'\n' ;;
+        upload) upload="$upload$wt"$'\n' ;;
+        *) log "keep $wt (${verdict#skip: })" ;;
+      esac
+    done
+  done
+
+  while IFS= read -r wt; do
+    [ -n "$wt" ] || continue
+    if [ "$DRY_RUN" = 1 ]; then log "would remove worktree $wt (PR merged)"; continue; fi
+    log "remove worktree $wt (PR merged)"
+    remove_worktree "$wt"
+  done <<<"$merged"
+
+  if [ -n "$upload" ]; then
+    echo "These unmerged worktrees would be pushed to origin (uncommitted work becomes a wip commit), then removed:"
+    printf '%s' "$upload" | sed 's/^/  /'
+    if [ "$DRY_RUN" = 1 ]; then return 0; fi
+    confirm "Push and remove them?" || return 0
+    while IFS= read -r wt; do
+      [ -n "$wt" ] || continue
+      if upload_worktree "$wt"; then
+        log "remove worktree $wt (uploaded)"
+        remove_worktree "$wt"
+      else
+        warn "keep $wt: push failed"
+      fi
+    done <<<"$upload"
+  fi
+}
+
+# ---------------------------------------------------------------- prune
+
+LOCK="${TMPDIR:-/tmp}/storage-prune.lock"
+
+cmd_prune() {
+  local scope=all arg
+  for arg in "$@"; do
+    case "$arg" in
+      caches | worktrees) scope="$arg" ;;
+      --all-merged) ALL_MERGED=1 ;;
+      --upload) UPLOAD=1; ALL_MERGED=1 ;;
+      --dry-run) DRY_RUN=1 ;;
+      --yes) ASSUME_YES=1 ;;
+      --quiet) QUIET=1 ;;
+      *) echo "unknown prune option: $arg" >&2; exit 2 ;;
+    esac
+  done
+
+  if ! mkdir "$LOCK" 2>/dev/null; then
+    if kill -0 "$(cat "$LOCK/pid" 2>/dev/null)" 2>/dev/null; then
+      warn "another prune is running"
+      exit 0
+    fi
+    rm -rf "$LOCK"
+    mkdir "$LOCK" || exit 1
+  fi
+  echo $$ >"$LOCK/pid"
+  trap 'rm -rf "$LOCK"' EXIT
+
+  local before
+  before="$(free_gb)"
+  [ "$scope" != worktrees ] && prune_caches
+  [ "$scope" != caches ] && prune_worktrees
+  log "freed about $((FREED_KB / 1048576)) GB (free ${before} GB -> $(free_gb) GB)"
+}
+
+# ---------------------------------------------------------------- status
+
+cmd_status() {
+  local entry path name
+  echo "free space:  $(free_gb) GB (prune pressure below $PRESSURE_GB GB)"
+  if drive_mounted; then echo "drive:       $DRIVE (mounted)"; else echo "drive:       $DRIVE (not mounted, caches on local disk)"; fi
+  echo "caches:"
+  for entry in "${CACHE_TARGETS[@]}"; do
+    path="${entry%%|*}"
+    name="${entry##*|}"
+    printf '  %-48s -> %-52s %s\n' "${path/#$HOME/~}" "$(readlink "$path" 2>/dev/null || echo 'not linked')" \
+      "$(du -sh "$path/" 2>/dev/null | awk '{ print $1 }')"
+  done
+  echo "worktrees:"
+  local root_list="$WORKTREE_ROOTS" root count
+  while [ -n "$root_list" ]; do
+    root="${root_list%%:*}"
+    case "$root_list" in *:*) root_list="${root_list#*:}" ;; *) root_list="" ;; esac
+    count="$(find "$root" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')"
+    echo "  ${root/#$HOME/~}: $count (inspect sizes: dust -P -d 1 '$root')"
+  done
+}
+
+case "${1:-status}" in
+  status) cmd_status ;;
+  link) shift; [ "${1:-}" = "--quiet" ] && QUIET=1; cmd_link ;;
+  prune) shift; cmd_prune "$@" ;;
+  -h | --help | help) sed -n '3,12p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "usage: storage status | link | prune (see --help)" >&2; exit 2 ;;
+esac
