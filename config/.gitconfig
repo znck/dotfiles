@@ -32,3 +32,5 @@
 
 [init]
 	defaultBranch = main
+[url "https://github.com/"]
+	pushInsteadOf = git@github.com:

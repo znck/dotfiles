@@ -1,0 +1,864 @@
+#!/usr/bin/env bash
+#
+# storage — keep this Mac's disk usable.
+#
+#   storage status                 free space, drive state, cache locations
+#   storage link [--quiet]         point caches at the external drive when it is
+#                                  mounted, at local disk when it is not
+#   storage prune [caches|worktrees|tmp] [--all-merged] [--upload] [--dry-run] [--yes]
+#                 [--if-low] [--low|--critical]
+#                                  delete stale caches, merged agent worktrees and
+#                                  idle temporary files; --if-low does nothing
+#                                  unless free space is low; --low and --critical
+#                                  prune as if it were
+#
+# In a terminal, prune is interactive: it shows what it
+# found in groups with sizes, and runs the groups left ticked. Before it skips
+# a worktree (detached HEAD, uncommitted changes, not merged) it asks whether
+# to keep or delete it. --yes skips all of that.
+#
+# Caches (zk, Xcode DerivedData, npm, cargo) stay at their usual paths as
+# symlinks, so no tool needs configuring. A worktree is created on the Mac;
+# prune moves it to the drive once no process is in it, and leaves a symlink at
+# its path. It cannot be used while the drive is away.
+#
+# Pruning has three levels, by free space on the Mac's disk:
+#   normal    caches idle 7 days, merged worktrees after 7 days, worktrees
+#             idle 1 day move to the drive, temporary files idle 3 days
+#   low       (< 25 GB) caches and temporary files idle 1 day, every merged worktree, every
+#             worktree not in use moves to the drive, build outputs (.build,
+#             target) idle 1 day, node_modules of Codex worktrees idle 7
+#             days, package manager caches
+#   critical  (< 10 GB) the same with 1 hour in place of 1 day, the SwiftPM
+#             cache, and, while the drive is away, worktrees not in use that
+#             have nothing uncommitted and no commit missing from origin; their
+#             branches stay
+# Only files that can be rebuilt or checked out again are deleted at any level.
+# Written for macOS's bash 3.2.
+
+set -uo pipefail
+
+DRIVE="${STORAGE_DRIVE:-/Volumes/Developer}"
+DRIVE_ROOT="$DRIVE/Cache"
+DRIVE_WORKTREES="${STORAGE_DRIVE_WORKTREES:-$DRIVE/Worktrees}"
+LOCAL_ROOT="${STORAGE_LOCAL_ROOT:-$HOME/.local/share/storage/cache}"
+# Colon-separated directories whose children are git worktrees.
+WORKTREE_ROOTS="${STORAGE_WORKTREE_ROOTS:-$HOME/Workspace/znck/workspace/.claude/worktrees}"
+CACHE_AGE_DAYS="${STORAGE_CACHE_AGE_DAYS:-7}"
+DEVICE_SUPPORT_AGE_DAYS="${STORAGE_DEVICE_SUPPORT_AGE_DAYS:-30}"
+WORKTREE_AGE_DAYS="${STORAGE_WORKTREE_AGE_DAYS:-7}"
+TMP_AGE_DAYS="${STORAGE_TMP_AGE_DAYS:-3}"
+# Colon-separated temporary directories; only this user's entries are pruned.
+TMP_ROOTS="${STORAGE_TMP_ROOTS:-/private/tmp:${TMPDIR:-/private/tmp}}"
+WORKTREE_OFFLOAD_AGE_DAYS="${STORAGE_WORKTREE_OFFLOAD_AGE_DAYS:-1}"
+# Marks a worktree as locked by this script while its drive is away.
+AWAY_LOCK="storage: on $DRIVE, which is not mounted"
+PRESSURE_GB="${STORAGE_PRESSURE_GB:-25}"
+CRITICAL_GB="${STORAGE_CRITICAL_GB:-10}"
+# Colon-separated directories searched for build outputs when space is low.
+BUILD_ROOTS="${STORAGE_BUILD_ROOTS:-$HOME/Workspace/znck/workspace:$HOME/Code/workspace:$HOME/.codex/worktrees}"
+# Colon-separated directories of worktrees that other agents leave behind. The
+# worktrees stay; an idle one loses its node_modules when space is low.
+IDLE_WORKTREE_ROOTS="${STORAGE_IDLE_WORKTREE_ROOTS:-$HOME/.codex/worktrees}"
+
+# "path|name": the path stays put; its content lives in <cache root>/<name>.
+CACHE_TARGETS=(
+  "$HOME/.cache/zk|zk"
+  "$HOME/Library/Developer/Xcode/DerivedData|xcode-derived-data"
+  "$HOME/.npm|npm"
+  "$HOME/.cargo/registry|cargo-registry"
+)
+
+QUIET=0
+DRY_RUN=0
+ASSUME_YES=0
+ALL_MERGED=0
+UPLOAD=0
+IF_LOW=0
+# While planning, actions are recorded in $PLAN instead of run.
+PLANNING=0
+PLAN=""
+UPLOAD_GROUP="Push and remove unmerged worktrees"
+FORCE_GROUP="Delete worktree"
+# 0 normal, 1 low, 2 critical; set once per prune.
+LEVEL=0
+
+log() { [ "$QUIET" = 1 ] || echo "$(date '+%F %T') $*"; }
+warn() { echo "$(date '+%F %T') $*" >&2; }
+
+# ---------------------------------------------------------------- drive
+
+# A mounted volume has a different device number than the directory holding
+# its mount point; a stale empty /Volumes/<name> directory does not.
+drive_mounted() {
+  [ -d "$DRIVE" ] || return 1
+  [ "$(stat -f %d "$DRIVE" 2>/dev/null)" != "$(stat -f %d "$(dirname "$DRIVE")" 2>/dev/null)" ]
+}
+
+cache_root() {
+  if drive_mounted; then echo "$DRIVE_ROOT"; else echo "$LOCAL_ROOT"; fi
+}
+
+# ---------------------------------------------------------------- link
+
+link_target() {
+  local path="$1" name="$2" want local_dir drive_dir current
+  local_dir="$LOCAL_ROOT/$name"
+  drive_dir="$DRIVE_ROOT/$name"
+  if drive_mounted; then want="$drive_dir"; else want="$local_dir"; fi
+
+  # First run: adopt the existing real directory. Moving it onto the drive is a
+  # one-time copy; moving it to local disk is instant.
+  if [ -e "$path" ] && [ ! -L "$path" ]; then
+    mkdir -p "$(dirname "$want")"
+    if [ -e "$want" ] && [ -n "$(ls -A "$want" 2>/dev/null)" ]; then
+      warn "skip $path: $want already has content"
+      return 1
+    fi
+    rmdir "$want" 2>/dev/null || true
+    log "adopt $path -> $want"
+    mv "$path" "$want" || return 1
+  fi
+
+  mkdir -p "$want" "$(dirname "$path")" || return 1
+  current="$(readlink "$path" 2>/dev/null || true)"
+  if [ "$current" != "$want" ]; then
+    log "link $path -> $want"
+    ln -sfn "$want" "$path" || return 1
+  fi
+
+  # Caches are rebuildable: while the drive holds them, local copies only waste
+  # space on the Mac.
+  if [ "$want" = "$drive_dir" ] && [ -d "$local_dir" ] && [ -n "$(ls -A "$local_dir" 2>/dev/null)" ]; then
+    log "free local copy $local_dir"
+    rm -rf "${local_dir:?}"/* "${local_dir:?}"/.[!.]* 2>/dev/null || true
+  fi
+}
+
+# While the drive is away, git sees its worktrees as missing and
+# `git worktree prune` would forget them. A lock prevents that; it comes off
+# when the drive is back.
+guard_drive_worktrees() {
+  local root root_list="$WORKTREE_ROOTS" common meta
+  while [ -n "$root_list" ]; do
+    root="${root_list%%:*}"
+    case "$root_list" in *:*) root_list="${root_list#*:}" ;; *) root_list="" ;; esac
+    common="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || continue
+    for meta in "$common"/worktrees/*; do
+      [ -f "$meta/gitdir" ] || continue
+      case "$(cat "$meta/gitdir")" in "$DRIVE_WORKTREES"/*) ;; *) continue ;; esac
+      if drive_mounted; then
+        if [ "$(cat "$meta/locked" 2>/dev/null)" = "$AWAY_LOCK" ]; then rm -f "$meta/locked"; fi
+      elif [ ! -e "$meta/locked" ]; then
+        log "lock $(basename "$meta") until $DRIVE is back"
+        echo "$AWAY_LOCK" >"$meta/locked"
+      fi
+    done
+  done
+}
+
+cmd_link() {
+  local entry rc=0
+  for entry in "${CACHE_TARGETS[@]}"; do
+    link_target "${entry%%|*}" "${entry##*|}" || rc=1
+  done
+  guard_drive_worktrees
+  return $rc
+}
+
+# ---------------------------------------------------------------- helpers
+
+free_gb() {
+  df -Pk "$HOME" | awk 'NR==2 { printf "%d", $4 / 1048576 }'
+}
+
+size_kb() {
+  du -sk "$1" 2>/dev/null | awk '{ print $1 }'
+}
+
+FREED_KB=0
+
+remove_path() {
+  local path="$1" reason="$2" kb
+  kb="$(size_kb "$path")"
+  kb="${kb:-0}"
+  if [ "$DRY_RUN" = 1 ]; then
+    log "would remove $path ($((kb / 1024)) MB, $reason)"
+    return
+  fi
+  log "remove $path ($((kb / 1024)) MB, $reason)"
+  if rm -rf "$path"; then FREED_KB=$((FREED_KB + kb)); fi
+}
+
+# act <group> <kind> <reason> <target>: run one prune action, or record it
+# while planning. Kinds: rm (a path), cmd (a command line), wt-remove, wt-move
+# and wt-upload (a worktree).
+act() {
+  local kb=0
+  if [ "$PLANNING" != 1 ]; then perform "$2" "$3" "$4"; return; fi
+  case "$2" in
+    cmd) ;;
+    tmp-list) kb="$(awk '{ kb += $1 } END { print kb + 0 }' "$4")" ;;
+    rm) kb="$(size_kb "$4")" ;;
+    # A worktree on the drive is a symlink; measure what it leads to.
+    *) kb="$(size_kb "$4/")" ;;
+  esac
+  # Paths already planned for removal inside a worktree are not counted twice.
+  [ "$2" = rm ] || kb="$(awk -F'\t' -v p="$4/" -v kb="${kb:-0}" 'index($5, p) == 1 { kb -= $3 } END { print (kb > 0 ? kb : 0) }' "$PLAN")"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "${kb:-0}" "$3" "$4" >>"$PLAN"
+}
+
+perform() {
+  local kind="$1" reason="$2" target="$3"
+  case "$kind" in
+    rm) remove_path "$target" "$reason" ;;
+    # shellcheck disable=SC2086
+    cmd) run_cleanup $target ;;
+    wt-move) move_worktree "$target" ;;
+    tmp-list)
+      # A file of "<kb><tab><path>" lines, removed together.
+      local count kb
+      count="$(wc -l <"$target" | tr -d ' ')"
+      kb="$(awk '{ kb += $1 } END { print kb + 0 }' "$target")"
+      if [ "$DRY_RUN" = 1 ]; then
+        log "would remove $count temporary entries ($(human_kb "$kb"), $reason); the largest:"
+        [ "$QUIET" = 1 ] || sort -rn "$target" | head -5 | while IFS=$'\t' read -r kb path; do echo "    $(human_kb "$kb")  $path"; done
+        return
+      fi
+      log "remove $count temporary entries ($(human_kb "$kb"), $reason)"
+      cut -f2- "$target" | tr '\n' '\0' | xargs -0 rm -rf
+      FREED_KB=$((FREED_KB + kb))
+      ;;
+    wt-force)
+      if [ "$DRY_RUN" = 1 ]; then log "would delete worktree $target ($reason)"; return; fi
+      log "delete worktree $target ($reason)"
+      remove_worktree "$target"
+      ;;
+    wt-tmp)
+      if [ "$DRY_RUN" = 1 ]; then log "would remove worktree $target ($reason)"; return; fi
+      # No --force: a temporary worktree with uncommitted work stays.
+      if git -C "$target" worktree remove "$target" 2>/dev/null; then
+        log "remove worktree $target ($reason)"
+      else
+        log "keep $target (uncommitted changes)"
+      fi
+      ;;
+    wt-remove | wt-upload)
+      if [ "$DRY_RUN" = 1 ]; then log "would remove worktree $target ($reason)"; return; fi
+      if [ "$kind" = wt-upload ] && ! upload_worktree "$target"; then
+        warn "keep $target: push failed"
+        return
+      fi
+      log "remove worktree $target ($reason)"
+      remove_worktree "$target"
+      ;;
+  esac
+}
+
+# cleanup <command...>: a tool's own cache cleanup, when the tool exists.
+cleanup() {
+  command -v "$1" >/dev/null 2>&1 || return 0
+  act "Tool cleanups" cmd "tool cleanup" "$*"
+}
+
+human_kb() {
+  awk -v kb="$1" 'BEGIN { if (kb >= 1048576) printf "%.1f GB", kb / 1048576; else printf "%d MB", kb / 1024 }'
+}
+
+pressure_level() {
+  local free
+  free="$(free_gb)"
+  if [ "$free" -lt "$CRITICAL_GB" ]; then echo 2; elif [ "$free" -lt "$PRESSURE_GB" ]; then echo 1; else echo 0; fi
+}
+
+level_name() {
+  case "$1" in 2) echo critical ;; 1) echo low ;; *) echo normal ;; esac
+}
+
+# Echo the idle age, in minutes, for this level: a day when low, an hour when
+# critical, else the given number of days.
+idle_minutes() {
+  case "$LEVEL" in 2) echo 60 ;; 1) echo 1440 ;; *) echo $(($1 * 1440)) ;; esac
+}
+
+age_label() {
+  if [ "$1" -ge 1440 ]; then echo "$(($1 / 1440))d"; else echo "$(($1 / 60))h"; fi
+}
+
+run_cleanup() {
+  if [ "$DRY_RUN" = 1 ]; then log "would run: $*"; return 0; fi
+  log "run: $*"
+  "$@" >/dev/null 2>&1 || true
+}
+
+# True when nothing under $1 was modified in the last $2 minutes.
+tree_stale() {
+  [ -z "$(find "$1" -type f -mmin "-$2" -print -quit 2>/dev/null)" ]
+}
+
+# ---------------------------------------------------------------- caches
+
+prune_children() {
+  # prune_children <group> <dir> <minutes> <reason>: remove direct children untouched for N minutes.
+  local group="$1" dir="$2" minutes="$3" reason="$4" child
+  [ -d "$dir" ] || return 0
+  while IFS= read -r child; do
+    [ -n "$child" ] && act "$group" rm "$reason" "$child"
+  done < <(find "$dir" -mindepth 1 -maxdepth 1 ! -name '.DS_Store' -mmin "+$minutes" 2>/dev/null)
+}
+
+prune_caches() {
+  local age label support dd
+  age="$(idle_minutes "$CACHE_AGE_DAYS")"
+  label="$(age_label "$age")"
+  # Device support is slow to rebuild, so it keeps a longer age at each level.
+  case "$LEVEL" in
+    2) support=1440 ;;
+    1) support=$((7 * 1440)) ;;
+    *) support=$((DEVICE_SUPPORT_AGE_DAYS * 1440)) ;;
+  esac
+
+  # Xcode's default DerivedData holds one folder per project.
+  prune_children "Xcode DerivedData" "$HOME/Library/Developer/Xcode/DerivedData" "$age" "DerivedData idle $label"
+
+  # zk's Xcode folders are each one build; drop a whole one when idle.
+  for dd in "$HOME"/.cache/zk/xcode/*; do
+    [ -d "$dd" ] || continue
+    tree_stale "$dd" "$age" && act "Xcode DerivedData" rm "zk DerivedData idle $label" "$dd"
+  done
+
+  prune_children "Nx cache" "$HOME/.cache/zk/nx/cache" "$age" "Nx cache idle $label"
+
+  # One folder per OS version/device; Xcode recreates it on reconnect.
+  prune_children "Device support" "$HOME/Library/Developer/Xcode/iOS DeviceSupport" "$support" "device support idle $(age_label "$support")"
+  prune_children "Device support" "$HOME/Library/Developer/Xcode/watchOS DeviceSupport" "$support" "device support idle $(age_label "$support")"
+
+  cleanup xcrun simctl delete unavailable
+
+  [ "$LEVEL" -ge 1 ] || return 0
+  prune_build_outputs "$age"
+  prune_idle_node_modules
+  cleanup brew cleanup -s --prune=1
+  cleanup pnpm store prune
+  [ "$LEVEL" -ge 2 ] || return 0
+  [ ! -e "$HOME/Library/Caches/org.swift.swiftpm" ] || act "SwiftPM cache" rm "SwiftPM cache" "$HOME/Library/Caches/org.swift.swiftpm"
+}
+
+# Remove SwiftPM `.build` and Cargo `target` directories that no build has
+# written to for <minutes>. Each is the largest part of a checkout and comes
+# back on the next build.
+prune_build_outputs() {
+  local minutes="$1" root root_list="$BUILD_ROOTS" dir manifest
+  while [ -n "$root_list" ]; do
+    root="${root_list%%:*}"
+    case "$root_list" in *:*) root_list="${root_list#*:}" ;; *) root_list="" ;; esac
+    [ -d "$root" ] || continue
+    while IFS= read -r dir; do
+      [ -n "$dir" ] || continue
+      case "$dir" in */.build) manifest=Package.swift ;; *) manifest=Cargo.toml ;; esac
+      [ -f "$(dirname "$dir")/$manifest" ] || continue
+      tree_stale "$dir" "$minutes" && act "Build outputs" rm "build output idle $(age_label "$minutes")" "$dir"
+    done < <(find "$root" -type d \( -name node_modules -o -name .git \) -prune -o \
+      -type d \( -name .build -o -name target \) -print -prune 2>/dev/null)
+  done
+}
+
+# Remove node_modules from worktrees that git has not touched for
+# WORKTREE_AGE_DAYS. Its own files say nothing of use, as installs rarely
+# rewrite them. A worktree is a child of its root, or one level below.
+prune_idle_node_modules() {
+  local root root_list="$IDLE_WORKTREE_ROOTS" wt gitdir dir minutes=$((WORKTREE_AGE_DAYS * 1440))
+  load_active_cwds
+  while [ -n "$root_list" ]; do
+    root="${root_list%%:*}"
+    case "$root_list" in *:*) root_list="${root_list#*:}" ;; *) root_list="" ;; esac
+    [ -d "$root" ] || continue
+    for wt in "$root"/* "$root"/*/*; do
+      [ -f "$wt/.git" ] || continue
+      gitdir="$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null)" || continue
+      worktree_in_use "$wt" && continue
+      tree_stale "$gitdir" "$minutes" || continue
+      while IFS= read -r dir; do
+        [ -f "$(dirname "$dir")/package.json" ] || continue
+        act "Build outputs" rm "worktree idle $(age_label "$minutes")" "$dir"
+      done < <(find "$wt" -type d -name .git -prune -o -type d -name node_modules -print -prune 2>/dev/null)
+    done
+  done
+}
+
+# ---------------------------------------------------------------- tmp
+
+# Remove this user's entries in the temporary directories that nothing has
+# written to for the level's age and that no process has open. These
+# directories can hold hundreds of thousands of entries, so every step works
+# on the whole list at once and the removal is one action.
+prune_tmp() {
+  local minutes root root_list="$TMP_ROOTS" seen=":" child label list="$LOCK/tmp-list" busy="$LOCK/tmp-busy"
+  minutes="$(idle_minutes "$TMP_AGE_DAYS")"
+  label="temporary, idle $(age_label "$minutes")"
+  : >"$list"
+
+  while [ -n "$root_list" ]; do
+    root="${root_list%%:*}"
+    case "$root_list" in *:*) root_list="${root_list#*:}" ;; *) root_list="" ;; esac
+    root="$(cd "$root" 2>/dev/null && pwd -P)" || continue
+    case "$seen" in *":$root:"*) continue ;; esac
+    seen="$seen$root:"
+
+    # Busy: anything this user's processes have open (working directories
+    # included), and anything with a recent file somewhere inside.
+    {
+      lsof -u "$(id -u)" -Fn 2>/dev/null | sed -n 's/^n//p'
+      find "$root" -mindepth 2 -mmin "-$minutes" 2>/dev/null
+    } | awk -v root="$root/" '
+      index($0, root) == 1 {
+        rest = substr($0, length(root) + 1)
+        sub(/\/.*/, "", rest)
+        if (rest != "" && !seen[rest]++) print root rest
+      }' >"$busy"
+
+    find "$root" -mindepth 1 -maxdepth 1 -user "$(id -u)" ! -type s -mmin "+$minutes" \
+      ! -name 'com.apple.*' ! -name TemporaryItems ! -name "$(basename "$LOCK")" 2>/dev/null |
+      awk 'NR == FNR { busy[$0]; next } !($0 in busy)' "$busy" - |
+      while IFS= read -r child; do
+        if [ -f "$child/.git" ]; then
+          act "Temporary files" wt-tmp "$label" "$child"
+        else
+          printf '%s\n' "$child"
+        fi
+      done | tr '\n' '\0' | xargs -0 du -sk 2>/dev/null >>"$list"
+  done
+  rm -f "$busy"
+  [ ! -s "$list" ] || act "Temporary files" tmp-list "$label" "$list"
+}
+
+# ---------------------------------------------------------------- worktrees
+
+ACTIVE_CWDS=""
+
+load_active_cwds() {
+  ACTIVE_CWDS="$(lsof -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')"
+}
+
+# lsof reports physical paths, so a worktree on the drive is matched by both
+# its path and where that path leads.
+worktree_in_use() {
+  local wt="$1" real
+  real="$(cd "$wt" 2>/dev/null && pwd -P)"
+  printf '%s\n%s\n' "$ACTIVE_CWDS" "$PWD" | awk -v p="$wt" -v r="${real:-$wt}" '
+    function under(d) { return index($0, d) == 1 && (length($0) == length(d) || substr($0, length(d) + 1, 1) == "/") }
+    under(p) || under(r) { found = 1 }
+    END { exit !found }'
+}
+
+iso_to_epoch() {
+  date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$1" +%s 2>/dev/null
+}
+
+# Echo "merged" / "upload" / "skip: <why>" for a worktree, deciding what pruning it means.
+classify_worktree() {
+  local wt="$1" branch info merged_at oid age_days dirty
+  if worktree_in_use "$wt"; then echo "skip: in use"; return; fi
+  if [ -f "$(git -C "$wt" rev-parse --git-dir)/locked" ]; then echo "skip: locked"; return; fi
+  branch="$(git -C "$wt" symbolic-ref --short -q HEAD)"
+  [ -n "$branch" ] || { echo "skip: detached HEAD"; return; }
+  # --no-optional-locks: status must not rewrite the index, whose age tells
+  # offload_worktrees whether the worktree is idle.
+  dirty="$(git --no-optional-locks -C "$wt" status --porcelain 2>/dev/null)"
+
+  info="$(cd "$wt" && gh pr list --head "$branch" --state merged --limit 1 \
+    --json mergedAt,headRefOid --jq '.[0] | select(. != null) | "\(.mergedAt) \(.headRefOid)"' 2>/dev/null)"
+
+  if [ -n "$info" ]; then
+    merged_at="${info%% *}"
+    oid="${info##* }"
+    if ! git -C "$wt" merge-base --is-ancestor HEAD "$oid" 2>/dev/null; then
+      # Commits after the merged PR: unpublished work, treat like any unmerged branch.
+      info=""
+    elif [ -n "$dirty" ]; then
+      echo "skip: merged but has uncommitted changes"
+      return
+    else
+      age_days=$(( ($(date +%s) - $(iso_to_epoch "$merged_at" || echo 0)) / 86400 ))
+      if [ "$ALL_MERGED" = 0 ] && [ "$age_days" -lt "$WORKTREE_AGE_DAYS" ]; then
+        echo "skip: merged ${age_days}d ago (< ${WORKTREE_AGE_DAYS}d)"
+        return
+      fi
+      echo "merged"
+      return
+    fi
+  fi
+
+  if [ "$UPLOAD" = 1 ]; then echo "upload"; else echo "skip: not merged"; fi
+}
+
+# True when a worktree can be checked out again as it is: git has not touched it
+# for an hour, nothing is uncommitted, and origin has every commit.
+worktree_restorable() {
+  local wt="$1" gitdir dirty ahead
+  gitdir="$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null)" || return 1
+  tree_stale "$gitdir" 60 || return 1
+  dirty="$(git --no-optional-locks -C "$wt" status --porcelain 2>/dev/null)" || return 1
+  ahead="$(git -C "$wt" rev-list --count HEAD --not --remotes 2>/dev/null)" || return 1
+  [ -z "$dirty" ] && [ "$ahead" = 0 ]
+}
+
+# Why a worktree is kept, and what deleting it would lose.
+worktree_summary() {
+  local wt="$1" why="$2" changed ahead
+  changed="$(git --no-optional-locks -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+  ahead="$(git -C "$wt" rev-list --count HEAD --not --remotes 2>/dev/null)"
+  [ "$changed" = 0 ] || why="$why, $changed uncommitted files"
+  [ "${ahead:-0}" = 0 ] || why="$why, $ahead commits not on origin"
+  echo "$why"
+}
+
+remove_worktree() {
+  local wt="$1" branch main
+  branch="$(git -C "$wt" symbolic-ref --short -q HEAD)"
+  main="$(dirname "$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir)")"
+  local kb real
+  kb="$(size_kb "$wt")"
+  real="$(cd "$wt" && pwd -P)"
+  if git -C "$main" worktree remove --force "$real"; then
+    # A worktree on the drive leaves its symlink behind.
+    if [ -L "$wt" ]; then rm -f "$wt"; fi
+    FREED_KB=$((FREED_KB + ${kb:-0}))
+    git -C "$main" branch -D "$branch" >/dev/null 2>&1 || true
+  else
+    warn "could not remove worktree $wt"
+  fi
+}
+
+upload_worktree() {
+  local wt="$1" branch
+  branch="$(git -C "$wt" symbolic-ref --short -q HEAD)"
+  if [ -n "$(git -C "$wt" status --porcelain)" ]; then
+    git -C "$wt" add -A && git -C "$wt" commit -q -m "wip: snapshot before storage prune" || return 1
+  fi
+  git -C "$wt" push -u origin "$branch"
+}
+
+confirm() {
+  [ "$ASSUME_YES" = 1 ] && return 0
+  local choice
+  read -r -p "$1 (y/n) " choice
+  case "$choice" in y | Y | yes) return 0 ;; *) return 1 ;; esac
+}
+
+prune_worktrees() {
+  local root wt verdict merged="" upload="" root_list
+  command -v gh >/dev/null 2>&1 || { warn "gh missing; skipping worktrees"; return 0; }
+  load_active_cwds
+
+  root_list="$WORKTREE_ROOTS"
+  [ "$LEVEL" -lt 2 ] || root_list="$root_list:$IDLE_WORKTREE_ROOTS"
+  while [ -n "$root_list" ]; do
+    root="${root_list%%:*}"
+    case "$root_list" in *:*) root_list="${root_list#*:}" ;; *) root_list="" ;; esac
+    [ -d "$root" ] || continue
+    for wt in "$root"/* "$root"/*/*; do
+      [ -f "$wt/.git" ] || continue
+      verdict="$(classify_worktree "$wt")"
+      case "$verdict" in
+        merged | upload | "skip: in use" | "skip: locked") ;;
+        *)
+          # With the drive there, offload_worktrees moves it instead.
+          if [ "$LEVEL" -ge 2 ] && ! drive_mounted && worktree_restorable "$wt"; then
+            act "Worktrees not in use" wt-tmp "not in use, all of it on origin" "$wt"
+            continue
+          fi
+          ;;
+      esac
+      case "$verdict" in
+        merged) merged="$merged$wt"$'\n' ;;
+        upload) upload="$upload$wt"$'\n' ;;
+        "skip: in use" | "skip: locked") log "keep $wt (${verdict#skip: })" ;;
+        *)
+          # Kept by default, but a person at the terminal may decide otherwise.
+          if [ "$PLANNING" = 1 ]; then
+            act "$FORCE_GROUP $(basename "$wt")" wt-force "$(worktree_summary "$wt" "${verdict#skip: }")" "$wt"
+          else
+            log "keep $wt (${verdict#skip: })"
+          fi
+          ;;
+      esac
+    done
+  done
+
+  # No here-strings: bash writes each to a temporary file, which a full disk refuses.
+  while IFS= read -r wt; do
+    [ -n "$wt" ] || continue
+    act "Merged worktrees" wt-remove "PR merged" "$wt"
+  done < <(printf '%s' "$merged")
+
+  if [ -n "$upload" ] && [ "$PLANNING" = 1 ]; then
+    while IFS= read -r wt; do
+      [ -n "$wt" ] && act "$UPLOAD_GROUP" wt-upload "uploaded" "$wt"
+    done < <(printf '%s' "$upload")
+  elif [ -n "$upload" ]; then
+    echo "These unmerged worktrees would be pushed to origin (uncommitted work becomes a wip commit), then removed:"
+    printf '%s' "$upload" | sed 's/^/  /'
+    if [ "$DRY_RUN" = 1 ]; then return 0; fi
+    confirm "Push and remove them?" || return 0
+    while IFS= read -r wt; do
+      [ -n "$wt" ] || continue
+      perform wt-upload "uploaded" "$wt"
+    done < <(printf '%s' "$upload")
+  fi
+}
+
+# Move worktrees no process is in to the drive, leaving a symlink at each
+# path. Normally only those idle for WORKTREE_OFFLOAD_AGE_DAYS; all of them
+# when space is low.
+offload_worktrees() {
+  local root root_list="$WORKTREE_ROOTS" wt gitdir dest kb minutes=0
+  drive_mounted || return 0
+  [ "$LEVEL" -ge 1 ] || minutes=$((WORKTREE_OFFLOAD_AGE_DAYS * 1440))
+  load_active_cwds
+
+  while [ -n "$root_list" ]; do
+    root="${root_list%%:*}"
+    case "$root_list" in *:*) root_list="${root_list#*:}" ;; *) root_list="" ;; esac
+    [ -d "$root" ] || continue
+    for wt in "$root"/*; do
+      [ ! -L "$wt" ] && [ -f "$wt/.git" ] || continue
+      gitdir="$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null)" || continue
+      worktree_in_use "$wt" && continue
+      # A lock means its owner is still using it.
+      [ -e "$gitdir/locked" ] && continue
+      if [ "$minutes" -gt 0 ] && ! tree_stale "$gitdir" "$minutes"; then continue; fi
+      dest="$DRIVE_WORKTREES/$(basename "$wt")"
+      if [ -e "$dest" ]; then warn "keep $wt local: $dest exists"; continue; fi
+      act "Move worktrees to the drive" wt-move "to $dest" "$wt"
+    done
+  done
+}
+
+move_worktree() {
+  local wt="$1" dest kb
+  dest="$DRIVE_WORKTREES/$(basename "$wt")"
+  # Deleted earlier in the same run.
+  [ -d "$wt" ] || return 0
+  kb="$(size_kb "$wt")"
+  if [ "$DRY_RUN" = 1 ]; then log "would move $wt to $dest ($((${kb:-0} / 1024)) MB)"; return; fi
+  log "move $wt to $dest ($((${kb:-0} / 1024)) MB)"
+  rm -rf "$dest.partial"
+  mkdir -p "$DRIVE_WORKTREES"
+  # The copy lands under a temporary name, so a failed one never looks done
+  # and leaves the worktree where it was.
+  if mv "$wt" "$dest.partial" && mv "$dest.partial" "$dest" && ln -s "$dest" "$wt"; then
+    git -C "$dest" worktree repair >/dev/null 2>&1 || warn "could not repair $dest"
+    FREED_KB=$((FREED_KB + ${kb:-0}))
+  else
+    warn "could not move $wt"
+    rm -rf "$dest.partial"
+  fi
+}
+
+# ---------------------------------------------------------------- interactive
+
+# Show the plan in groups, let the person untick some, then run the rest.
+choose_and_run() {
+  local groups=() picked=() group answer n i kind kb reason target total forced="$LOCK/forced"
+
+  # Each worktree prune would skip is asked about first, one at a time.
+  : >"$forced"
+  while IFS=$'\t' read -r group kind kb reason target <&3; do
+    [ "$kind" = wt-force ] || continue
+    echo
+    echo "Skipping worktree $(basename "$target") ($(human_kb "$kb")): $reason"
+    read -r -p "  Keep it? Enter keeps, d deletes it: " answer || return
+    case "$answer" in d | D | delete) printf '%s\t%s\n' "$reason" "$target" >>"$forced" ;; esac
+  done 3<"$PLAN"
+  awk -F'\t' '$2 != "wt-force"' "$PLAN" >"$PLAN.rest" && mv "$PLAN.rest" "$PLAN"
+
+  if [ ! -s "$PLAN" ] && [ ! -s "$forced" ]; then echo "Nothing to prune."; return; fi
+  while IFS= read -r group; do
+    groups+=("$group")
+    # Pushing branches is the one step that leaves this Mac: off unless ticked.
+    if [ "$group" = "$UPLOAD_GROUP" ]; then picked+=(0); else picked+=(1); fi
+  done < <(cut -f1 "$PLAN" | awk '!seen[$0]++')
+
+  while [ "${#groups[@]}" -gt 0 ]; do
+    echo
+    total=0
+    for i in "${!groups[@]}"; do
+      n="$(awk -F'\t' -v g="${groups[$i]}" '$1 == g { n++ } END { print n }' "$PLAN")"
+      kb="$(awk -F'\t' -v g="${groups[$i]}" '$1 == g { kb += $3 } END { print kb + 0 }' "$PLAN")"
+      [ "${picked[$i]}" = 1 ] && total=$((total + kb))
+      printf '  %d) [%s] %-36s %4d  %9s\n' "$((i + 1))" "$([ "${picked[$i]}" = 1 ] && echo x || echo ' ')" \
+        "${groups[$i]}" "$n" "$(human_kb "$kb")"
+    done
+    printf '  %-45s %9s\n' "ticked" "$(human_kb "$total")"
+    read -r -p "Number to tick or untick, l <number> to list, Enter to run, q to quit: " answer || return
+    case "$answer" in
+      "") break ;;
+      q) return ;;
+      l\ *) i="${answer#l }" ;;
+      *) i="$answer" ;;
+    esac
+    case "$i" in '' | *[!0-9]*) continue ;; esac
+    [ "$i" -ge 1 ] && [ "$i" -le "${#groups[@]}" ] || continue
+    i=$((i - 1))
+    case "$answer" in
+      l\ *)
+        awk -F'\t' -v g="${groups[$i]}" '$1 == g' "$PLAN" | sort -t$'\t' -k3 -rn | head -40 |
+          while IFS=$'\t' read -r group kind kb reason target; do
+            if [ "$kind" = tmp-list ]; then
+              sort -rn "$target" | head -40 | while IFS=$'\t' read -r kb target; do
+                printf '    %9s  %s\n' "$(human_kb "$kb")" "$target"
+              done
+            else
+              printf '    %9s  %s (%s)\n' "$(human_kb "$kb")" "${target/#$HOME/~}" "$reason"
+            fi
+          done
+        ;;
+      *) picked[$i]=$((1 - ${picked[$i]})) ;;
+    esac
+  done
+
+  # Deletions come first, so a deleted worktree is not also moved to the drive.
+  while IFS=$'\t' read -r reason target <&3; do
+    perform wt-force "$reason" "$target"
+  done 3<"$forced"
+
+  for i in "${!groups[@]}"; do
+    [ "${picked[$i]}" = 1 ] || continue
+    while IFS=$'\t' read -r group kind kb reason target <&3; do
+      [ "$group" = "${groups[$i]}" ] && perform "$kind" "$reason" "$target"
+    done 3<"$PLAN"
+  done
+}
+
+# ---------------------------------------------------------------- prune
+
+LOCK="${TMPDIR:-/tmp}/storage-prune.lock"
+
+# Take the lock, which is also where prune keeps its lists. Fails when the
+# directory or the pid inside it cannot be written.
+take_lock() {
+  if ! mkdir "$LOCK" 2>/dev/null; then
+    [ -d "$LOCK" ] || return 1
+    if kill -0 "$(cat "$LOCK/pid" 2>/dev/null)" 2>/dev/null; then
+      warn "another prune is running"
+      exit 0
+    fi
+    rm -rf "$LOCK"
+    mkdir "$LOCK" 2>/dev/null || return 1
+  fi
+  if ! { echo $$ >"$LOCK/pid"; } 2>/dev/null; then
+    rm -rf "$LOCK"
+    return 1
+  fi
+}
+
+# With the disk full, delete at the critical level without asking and without
+# a lock, one stage at a time, until the lock fits. These stages write
+# nothing, and two prunes deleting the same caches do no harm. Temporary files
+# need a list on disk, so they wait for the lock.
+prune_without_lock() {
+  local scope="$1" stage
+  warn "disk full, no room for $LOCK: pruning at the critical level without it"
+  LEVEL=2
+  ALL_MERGED=1
+  for stage in caches worktrees; do
+    case "$scope" in all | "$stage") ;; *) continue ;; esac
+    if [ "$stage" = caches ]; then prune_caches; else prune_worktrees; fi
+    [ "$DRY_RUN" = 1 ] || ! take_lock || return 0
+  done
+  [ "$DRY_RUN" = 1 ] || warn "still no room for $LOCK: free some space by hand and run prune again"
+  return 1
+}
+
+cmd_prune() {
+  local scope=all arg forced_level=""
+  for arg in "$@"; do
+    case "$arg" in
+      caches | worktrees | tmp) scope="$arg" ;;
+      --all-merged) ALL_MERGED=1 ;;
+      --upload) UPLOAD=1; ALL_MERGED=1 ;;
+      --dry-run) DRY_RUN=1 ;;
+      --yes) ASSUME_YES=1 ;;
+      --quiet) QUIET=1 ;;
+      --if-low) IF_LOW=1 ;;
+      --low) forced_level=1 ;;
+      --critical) forced_level=2 ;;
+      *) echo "unknown prune option: $arg" >&2; exit 2 ;;
+    esac
+  done
+
+  local interactive=0
+  LEVEL="${forced_level:-$(pressure_level)}"
+  if [ "$LEVEL" = 0 ] && [ "$IF_LOW" = 1 ]; then exit 0; fi
+  if [ -t 0 ] && [ -t 1 ] && [ "$ASSUME_YES" = 0 ] && [ "$QUIET" = 0 ] && [ "$IF_LOW" = 0 ]; then
+    interactive=1
+  fi
+
+  if ! take_lock; then
+    # A full disk has no room for the lock or the lists prune keeps beside it.
+    if [ "$(free_gb)" -ge 1 ]; then warn "cannot create $LOCK"; exit 1; fi
+    prune_without_lock "$scope" || exit 1
+  fi
+  trap 'rm -rf "$LOCK"' EXIT
+  # Ctrl-C or a closed terminal must still release the lock.
+  trap 'exit 130' INT TERM HUP
+
+  local before
+  before="$(free_gb)"
+  if [ "$LEVEL" -ge 1 ]; then
+    [ "$interactive" = 1 ] || log "$before GB free, $(level_name "$LEVEL"): pruning harder"
+    # A merged worktree has nothing left to keep, whatever its age.
+    ALL_MERGED=1
+  fi
+  if [ "$interactive" = 1 ]; then
+    PLANNING=1
+    PLAN="$LOCK/plan"
+    : >"$PLAN"
+    echo "$before GB free ($(level_name "$LEVEL")). Looking for what can go..."
+  fi
+  case "$scope" in all | caches) prune_caches ;; esac
+  case "$scope" in all | tmp) prune_tmp ;; esac
+  case "$scope" in
+    all | worktrees)
+      prune_worktrees
+      offload_worktrees
+      ;;
+  esac
+  if [ "$interactive" = 1 ]; then
+    PLANNING=0
+    choose_and_run
+  fi
+  log "freed about $((FREED_KB / 1048576)) GB (free ${before} GB -> $(free_gb) GB)"
+}
+
+# ---------------------------------------------------------------- status
+
+cmd_status() {
+  local entry path name
+  echo "free space:  $(free_gb) GB ($(level_name "$(pressure_level)"); low below $PRESSURE_GB GB, critical below $CRITICAL_GB GB)"
+  if drive_mounted; then echo "drive:       $DRIVE (mounted)"; else echo "drive:       $DRIVE (not mounted, caches on local disk)"; fi
+  echo "caches:"
+  for entry in "${CACHE_TARGETS[@]}"; do
+    path="${entry%%|*}"
+    name="${entry##*|}"
+    printf '  %-48s -> %-52s %s\n' "${path/#$HOME/~}" "$(readlink "$path" 2>/dev/null || echo 'not linked')" \
+      "$(du -sh "$path/" 2>/dev/null | awk '{ print $1 }')"
+  done
+  echo "worktrees:"
+  local root_list="$WORKTREE_ROOTS" root count
+  while [ -n "$root_list" ]; do
+    root="${root_list%%:*}"
+    case "$root_list" in *:*) root_list="${root_list#*:}" ;; *) root_list="" ;; esac
+    count="$(find "$root" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')"
+    echo "  ${root/#$HOME/~}: $count local, $(find "$root" -mindepth 1 -maxdepth 1 -type l 2>/dev/null | wc -l | tr -d ' ') on the drive (inspect sizes: dust -P -d 1 '$root')"
+  done
+}
+
+case "${1:-status}" in
+  status) cmd_status ;;
+  link) shift; [ "${1:-}" = "--quiet" ] && QUIET=1; cmd_link ;;
+  prune) shift; cmd_prune "$@" ;;
+  -h | --help | help) sed -n '3,33p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "usage: storage status | link | prune (see --help)" >&2; exit 2 ;;
+esac
