@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 
-# Two launchd agents: `storage link` whenever /Volumes changes (and at login),
-# and `storage prune` daily.
+# Three launchd agents: `storage link` whenever /Volumes changes (and at login),
+# `storage prune` daily, and `storage prune --if-low` every 10 minutes, which
+# only reads free space unless it is low. A build can fill the disk well
+# within an hour, so the check is frequent enough to act before critical.
 setup_storage() {
   local agents="$HOME/Library/LaunchAgents" log="$HOME/Library/Logs/storage.log"
   local path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -16,6 +18,10 @@ setup_storage() {
   install_storage_agent "$agents/com.znck.storage-prune.plist" "com.znck.storage-prune" "$path" "$log" \
     "<string>prune</string><string>--quiet</string>" \
     "<key>StartCalendarInterval</key><dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>17</integer></dict>"
+
+  install_storage_agent "$agents/com.znck.storage-prune-low.plist" "com.znck.storage-prune-low" "$path" "$log" \
+    "<string>prune</string><string>--if-low</string><string>--quiet</string>" \
+    "<key>StartInterval</key><integer>600</integer>"
 }
 
 install_storage_agent() {
