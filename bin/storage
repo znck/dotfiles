@@ -5,7 +5,7 @@
 #   storage status                 free space, drive state, cache locations
 #   storage link [--quiet]         point caches at the external drive when it is
 #                                  mounted, at local disk when it is not
-#   storage prune [caches|worktrees|tmp] [--all-merged] [--upload] [--dry-run] [--yes]
+#   storage prune [caches|worktrees|tmp|runner] [--all-merged] [--upload] [--dry-run] [--yes]
 #                 [--if-low] [--low|--critical]
 #                                  delete stale caches, merged agent worktrees and
 #                                  idle temporary files; --if-low does nothing
@@ -34,6 +34,11 @@
 #             have nothing uncommitted and no commit missing from origin; their
 #             branches stay
 # Only files that can be rebuilt or checked out again are deleted at any level.
+#
+# `prune runner` is for an account that runs a GitHub Actions runner: that
+# account's temporary files, old runner logs and finished runner updates. Each
+# runner account prunes its own files (see setup/70-storage.sh), so nothing here
+# runs as root. Checkouts, tools and toolchains stay.
 # Written for macOS's bash 3.2.
 
 set -uo pipefail
@@ -48,8 +53,13 @@ CACHE_AGE_DAYS="${STORAGE_CACHE_AGE_DAYS:-7}"
 DEVICE_SUPPORT_AGE_DAYS="${STORAGE_DEVICE_SUPPORT_AGE_DAYS:-30}"
 WORKTREE_AGE_DAYS="${STORAGE_WORKTREE_AGE_DAYS:-7}"
 TMP_AGE_DAYS="${STORAGE_TMP_AGE_DAYS:-3}"
+# launchd daemons may start without TMPDIR; ask macOS for this user's own.
+TMPDIR="${TMPDIR:-$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null)}"
 # Colon-separated temporary directories; only this user's entries are pruned.
 TMP_ROOTS="${STORAGE_TMP_ROOTS:-/private/tmp:${TMPDIR:-/private/tmp}}"
+# Where this account's GitHub Actions runner is installed, if it has one.
+RUNNER_ROOT="${STORAGE_RUNNER_ROOT:-$HOME/actions-runner}"
+RUNNER_LOG_AGE_DAYS="${STORAGE_RUNNER_LOG_AGE_DAYS:-7}"
 WORKTREE_OFFLOAD_AGE_DAYS="${STORAGE_WORKTREE_OFFLOAD_AGE_DAYS:-1}"
 # Marks a worktree as locked by this script while its drive is away.
 AWAY_LOCK="storage: on $DRIVE, which is not mounted"
@@ -395,6 +405,8 @@ prune_idle_node_modules() {
 prune_tmp() {
   local minutes root root_list="$TMP_ROOTS" seen=":" child label list="$LOCK/tmp-list" busy="$LOCK/tmp-busy"
   minutes="$(idle_minutes "$TMP_AGE_DAYS")"
+  # A job can need a file it wrote hours ago and no longer has open.
+  if [ "$minutes" -lt 1440 ] && runner_busy; then minutes=1440; fi
   label="temporary, idle $(age_label "$minutes")"
   : >"$list"
 
@@ -430,6 +442,38 @@ prune_tmp() {
   done
   rm -f "$busy"
   [ ! -s "$list" ] || act "Temporary files" tmp-list "$label" "$list"
+}
+
+# ---------------------------------------------------------------- runner
+
+# True while this account's runner is running a job.
+runner_busy() {
+  pgrep -u "$(id -u)" -f '/Runner\.Worker ' >/dev/null 2>&1
+}
+
+# Remove what a GitHub Actions runner leaves in its own directory. Its
+# temporary directory is prune_tmp's job.
+prune_runner() {
+  local work="$RUNNER_ROOT/_work" minutes list="$LOCK/runner-logs"
+  [ -f "$RUNNER_ROOT/.runner" ] || return 0
+
+  if ! runner_busy; then
+    minutes="$(idle_minutes "$TMP_AGE_DAYS")"
+    prune_children "Runner files" "$work/_temp" "$minutes" "job files idle $(age_label "$minutes")"
+    # The unpacked download of a runner update, of no use once installed.
+    if [ -n "$(find "$work/_update" -maxdepth 0 -mmin +1440 2>/dev/null)" ] && tree_stale "$work/_update" 1440; then
+      act "Runner files" rm "finished runner update" "$work/_update"
+    fi
+  fi
+
+  # A full disk may have no lock directory, and so no room for the list.
+  [ -d "$LOCK" ] || return 0
+  # Never less than a day, as the running listener keeps its log open.
+  minutes="$(idle_minutes "$RUNNER_LOG_AGE_DAYS")"
+  [ "$minutes" -ge 1440 ] || minutes=1440
+  find "$RUNNER_ROOT/_diag" -maxdepth 1 -type f -name '*.log' -mmin "+$minutes" -print0 2>/dev/null |
+    xargs -0 du -sk 2>/dev/null >"$list"
+  [ ! -s "$list" ] || act "Runner files" tmp-list "runner logs idle $(age_label "$minutes")" "$list"
 }
 
 # ---------------------------------------------------------------- worktrees
@@ -762,9 +806,9 @@ prune_without_lock() {
   warn "disk full, no room for $LOCK: pruning at the critical level without it"
   LEVEL=2
   ALL_MERGED=1
-  for stage in caches worktrees; do
+  for stage in caches runner worktrees; do
     case "$scope" in all | "$stage") ;; *) continue ;; esac
-    if [ "$stage" = caches ]; then prune_caches; else prune_worktrees; fi
+    "prune_$stage"
     [ "$DRY_RUN" = 1 ] || ! take_lock || return 0
   done
   [ "$DRY_RUN" = 1 ] || warn "still no room for $LOCK: free some space by hand and run prune again"
@@ -775,7 +819,7 @@ cmd_prune() {
   local scope=all arg forced_level=""
   for arg in "$@"; do
     case "$arg" in
-      caches | worktrees | tmp) scope="$arg" ;;
+      caches | worktrees | tmp | runner) scope="$arg" ;;
       --all-merged) ALL_MERGED=1 ;;
       --upload) UPLOAD=1; ALL_MERGED=1 ;;
       --dry-run) DRY_RUN=1 ;;
@@ -818,7 +862,8 @@ cmd_prune() {
     echo "$before GB free ($(level_name "$LEVEL")). Looking for what can go..."
   fi
   case "$scope" in all | caches) prune_caches ;; esac
-  case "$scope" in all | tmp) prune_tmp ;; esac
+  case "$scope" in all | runner) prune_runner ;; esac
+  case "$scope" in all | tmp | runner) prune_tmp ;; esac
   case "$scope" in
     all | worktrees)
       prune_worktrees
@@ -859,6 +904,6 @@ case "${1:-status}" in
   status) cmd_status ;;
   link) shift; [ "${1:-}" = "--quiet" ] && QUIET=1; cmd_link ;;
   prune) shift; cmd_prune "$@" ;;
-  -h | --help | help) sed -n '3,33p' "$0" | sed 's/^# \{0,1\}//' ;;
+  -h | --help | help) sed -n '3,41p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) echo "usage: storage status | link | prune (see --help)" >&2; exit 2 ;;
 esac
