@@ -22,22 +22,67 @@ setup_storage() {
   install_storage_agent "$agents/com.znck.storage-prune-low.plist" "com.znck.storage-prune-low" "$path" "$log" \
     "<string>prune</string><string>--if-low</string><string>--quiet</string>" \
     "<key>StartInterval</key><integer>600</integer>"
+
+  setup_runner_storage "$path"
 }
 
-install_storage_agent() {
-  local file="$1" label="$2" path="$3" log="$4" args="$5" trigger="$6" content domain
-  domain="gui/$(id -u)"
-  content="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+# On a Mac that hosts GitHub Actions runners, each runner is a system daemon
+# with an account of its own, whose temporary files no other account can read.
+# Give each one an hourly `storage prune runner` under that same account.
+# Jobs leave gigabytes there and never return to them, so a day idle is enough.
+# Writing to /Library/LaunchDaemons needs sudo, asked for only on a change.
+setup_runner_storage() {
+  local path="$1" daemon user dir home label file content tmp
+  for daemon in /Library/LaunchDaemons/actions.runner.*.plist; do
+    [ -f "$daemon" ] || continue
+    user="$(/usr/libexec/PlistBuddy -c 'Print :UserName' "$daemon" 2>/dev/null)" || continue
+    dir="$(/usr/libexec/PlistBuddy -c 'Print :WorkingDirectory' "$daemon" 2>/dev/null)" || continue
+    # This account's own agents already cover it, and root must never prune.
+    case "$user" in root | "$(id -un)") continue ;; esac
+    home="$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | awk '{ print $2 }')"
+    [ -n "$home" ] || continue
+
+    label="com.znck.storage-runner.$user"
+    file="/Library/LaunchDaemons/$label.plist"
+    content="$(storage_plist "$label" "$path" "$home/Library/Logs/storage.log" \
+      "<string>prune</string><string>runner</string><string>--quiet</string>" \
+      "<key>UserName</key><string>$user</string><key>StartInterval</key><integer>3600</integer>" \
+      "<key>HOME</key><string>$home</string><key>STORAGE_RUNNER_ROOT</key><string>$dir</string><key>STORAGE_TMP_AGE_DAYS</key><string>1</string>")"
+    if [ -f "$file" ] && [ "$(cat "$file")" = "$content" ] && launchctl print "system/$label" >/dev/null 2>&1; then
+      skip "$label"
+      continue
+    fi
+
+    step "$label"
+    tmp="$(mktemp)"
+    printf '%s\n' "$content" >"$tmp"
+    sudo install -o root -g wheel -m 644 "$tmp" "$file"
+    rm -f "$tmp"
+    sudo launchctl bootout "system/$label" >/dev/null 2>&1 || true
+    sudo launchctl bootstrap system "$file"
+  done
+}
+
+# storage_plist <label> <path> <log> <args> <trigger> [<extra environment>]
+storage_plist() {
+  local label="$1" path="$2" log="$3" args="$4" trigger="$5" env="${6:-}"
+  echo "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
 <plist version=\"1.0\"><dict>
 <key>Label</key><string>$label</string>
 <key>ProgramArguments</key><array><string>/bin/bash</string><string>$ROOT/bin/storage</string>$args</array>
-<key>EnvironmentVariables</key><dict><key>PATH</key><string>$path</string></dict>
+<key>EnvironmentVariables</key><dict><key>PATH</key><string>$path</string>$env</dict>
 <key>StandardOutPath</key><string>$log</string>
 <key>StandardErrorPath</key><string>$log</string>
 <key>LowPriorityIO</key><true/>
 $trigger
 </dict></plist>"
+}
+
+install_storage_agent() {
+  local file="$1" label="$2" path="$3" log="$4" args="$5" trigger="$6" content domain
+  domain="gui/$(id -u)"
+  content="$(storage_plist "$label" "$path" "$log" "$args" "$trigger")"
 
   if [ -f "$file" ] && [ "$(cat "$file")" = "$content" ] && launchctl print "$domain/$label" >/dev/null 2>&1; then
     skip "$label"
